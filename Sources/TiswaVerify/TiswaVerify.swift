@@ -60,10 +60,18 @@ public final class TiswaVerify: NSObject {
     private func begin(_ run: Run) async {
         run.poll = Task { [client] in
             var returningSince: Date?
+            var failuresInARow = 0
+            let startedAt = Date()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(client.configuration.pollInterval * 1_000_000_000))
                 guard !Task.isCancelled else { return }
-                switch try? await client.poll(run.check) {
+                // Offline or never answered: stop after the check's own lifetime, or 30 failed polls in a row,
+                // instead of waiting forever (audit 2026-11-26, H10).
+                if Date().timeIntervalSince(startedAt) > client.configuration.deadline { run.finish(.failure(.expired)); return }
+                let answer = try? await client.poll(run.check)
+                failuresInARow = answer == nil ? failuresInARow + 1 : 0
+                if failuresInARow >= 30 { run.finish(.failure(.expired)); return }
+                switch answer {
                 case .code(let code)?: run.finish(.success(run.check.result(code: code)))
                 case .failed(let error)?: run.finish(.failure(error))
                 case .returning?:
@@ -110,7 +118,9 @@ public final class TiswaVerify: NSObject {
         session.presentationContextProvider = run.anchorProvider
         session.prefersEphemeralWebBrowserSession = false
         run.session = session
-        session.start()
+        // start() says false when the sheet cannot be shown (no window, another session up): end the check
+        // instead of waiting on a sheet that never opened (audit 2026-11-26, H10).
+        if !session.start() { run.finish(.failure(.cancelled)) }
     }
 
     // MARK: One check

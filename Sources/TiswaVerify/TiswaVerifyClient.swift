@@ -11,17 +11,20 @@ public struct TiswaVerifyConfiguration: Sendable {
     public var sheetBase: URL
     /// How often the check is polled while the shopper is away (the backstop for a lost return).
     public var pollInterval: TimeInterval
+    /// A check lasts 10 minutes on the server; the SDK gives up a little after that, offline or not.
+    public var deadline: TimeInterval
 
     public init(publishableKey: String, program: String, redirectURI: URL,
                 apiBase: URL = URL(string: "https://api.tiswa.app/v1")!,
                 sheetBase: URL = URL(string: "https://verify.tiswa.app")!,
-                pollInterval: TimeInterval = 2) {
+                pollInterval: TimeInterval = 2, deadline: TimeInterval = 660) {
         self.publishableKey = publishableKey
         self.program = program
         self.redirectURI = redirectURI
         self.apiBase = apiBase
         self.sheetBase = sheetBase
         self.pollInterval = pollInterval
+        self.deadline = deadline
     }
 }
 
@@ -49,6 +52,8 @@ public enum TiswaVerifyError: Error, Equatable, Sendable {
     /// Tiswa answered with an error: `code` is the API's error code (`invalid_redirect_uri`, …).
     case api(status: Int, code: String, message: String)
     case invalidResponse
+    /// The app link Tiswa answered with is not a Tiswa https address; nothing was opened.
+    case unsafeLink
 }
 
 /// A started check.
@@ -108,10 +113,13 @@ public struct TiswaVerifyClient: Sendable {
             "code_challenge": pkce.challenge, "code_challenge_method": "S256", "state": state, "browser_secret": secret,
         ]
         if let nonce { body["nonce"] = nonce }
-        let reply = try await post("authorize/start", body)
-        guard let id = reply["request_id"] as? String, let link = (reply["app_link"] as? String).flatMap(URL.init(string:)) else {
+        // The state doubles as the idempotency key: a start sent twice opens one check (audit 2026-11-26, H10).
+        let reply = try await post("authorize/start", body, idempotencyKey: state)
+        guard let id = reply["request_id"] as? String, id.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil,
+              let link = (reply["app_link"] as? String).flatMap(URL.init(string:)) else {
             throw TiswaVerifyError.invalidResponse
         }
+        guard Self.isTiswaLink(link) else { throw TiswaVerifyError.unsafeLink }
         return TiswaVerifyCheck(requestID: id, appLink: link, pkce: pkce, state: state, browserSecret: secret, nonce: nonce,
                                 redirectURI: configuration.redirectURI)
     }
@@ -122,7 +130,11 @@ public struct TiswaVerifyClient: Sendable {
         switch reply["status"] as? String {
         case "open": return .waiting
         case "approved":
-            if let code = reply["code"] as? String, code.hasPrefix("vc_") { return .code(code) }
+            if let code = reply["code"] as? String, code.hasPrefix("vc_") {
+                // A code is this check's only when it carries this check's state, as on the return URL (audit H10).
+                guard reply["state"] as? String == check.state else { return .failed(.stateMismatch) }
+                return .code(code)
+            }
             return .returning
         case "declined": return .failed(.notEligible)
         case "expired": return .failed(.expired)
@@ -130,11 +142,18 @@ public struct TiswaVerifyClient: Sendable {
         }
     }
 
-    private func post(_ path: String, _ body: [String: String]) async throws -> [String: Any] {
+    /// `https://tiswa.app/…` or `https://<name>.tiswa.app/…` only.
+    public static func isTiswaLink(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, let host = url.host?.lowercased() else { return false }
+        return host == "tiswa.app" || host.hasSuffix(".tiswa.app")
+    }
+
+    private func post(_ path: String, _ body: [String: String], idempotencyKey: String? = nil) async throws -> [String: Any] {
         var request = URLRequest(url: configuration.apiBase.appendingPathComponent(path))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(configuration.publishableKey, forHTTPHeaderField: "Tiswa-Publishable-Key")
+        if let idempotencyKey { request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key") }
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         request.timeoutInterval = 10
         let (data, response) = try await send(request)

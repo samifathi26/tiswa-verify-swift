@@ -26,6 +26,7 @@ final class TiswaVerifyTests: XCTestCase {
         let request = try XCTUnwrap(sent.value)
         XCTAssertEqual(request.url?.absoluteString, "https://api.example.test/v1/authorize/start")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Tiswa-Publishable-Key"), "tsw_pk_test_x")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), check.state)
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: String])
         XCTAssertEqual(body["surface"], "app_link")
         XCTAssertEqual(body["redirect_uri"], "shopexample://tiswa/return")
@@ -53,16 +54,25 @@ final class TiswaVerifyTests: XCTestCase {
 
     func testPollStates() async throws {
         let answers = Box<[String]>([#"{"status":"open"}"#, #"{"status":"approved","code_already_issued":true,"state":"s"}"#,
-                                     #"{"status":"approved","code":"vc_ab","state":"s"}"#, #"{"status":"declined"}"#,
-                                     #"{"status":"expired"}"#])
+                                     #"{"status":"approved","code":"vc_ab","state":"st 1&x"}"#, #"{"status":"declined"}"#,
+                                     #"{"status":"expired"}"#, #"{"status":"approved","code":"vc_cd","state":"other"}"#])
         let client = TiswaVerifyClient(configuration: config) { request in
             XCTAssertTrue(request.url!.path.hasSuffix("/authorize/9b1c/result"))
             return Self.reply(200, answers.value!.removeFirst())
         }
         let check = Self.check()
         let polls = [try await client.poll(check), try await client.poll(check), try await client.poll(check),
-                     try await client.poll(check), try await client.poll(check)]
-        XCTAssertEqual(polls, [.waiting, .returning, .code("vc_ab"), .failed(.notEligible), .failed(.expired)])
+                     try await client.poll(check), try await client.poll(check), try await client.poll(check)]
+        XCTAssertEqual(polls, [.waiting, .returning, .code("vc_ab"), .failed(.notEligible), .failed(.expired), .failed(.stateMismatch)])
+    }
+
+    func testOnlyTiswaLinksOpen() {
+        XCTAssertTrue(TiswaVerifyClient.isTiswaLink(URL(string: "https://tiswa.app/v/#r=1")!))
+        XCTAssertTrue(TiswaVerifyClient.isTiswaLink(URL(string: "https://verify.tiswa.app/x")!))
+        XCTAssertFalse(TiswaVerifyClient.isTiswaLink(URL(string: "http://tiswa.app/v")!))
+        XCTAssertFalse(TiswaVerifyClient.isTiswaLink(URL(string: "https://eviltiswa.app/v")!))
+        XCTAssertFalse(TiswaVerifyClient.isTiswaLink(URL(string: "https://tiswa.app.evil.test/v")!))
+        XCTAssertFalse(TiswaVerifyClient.isTiswaLink(URL(string: "https://user@tiswa.app/v")!))
     }
 
     func testReturnURLParsing() throws {
