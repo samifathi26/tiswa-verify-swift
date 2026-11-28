@@ -84,14 +84,28 @@ public enum TiswaVerifyPoll: Equatable, Sendable {
     case failed(TiswaVerifyError)
 }
 
+/// Rejects HTTP redirects so `Tiswa-Publishable-Key` and `browser_secret` never leak to a redirect target.
+final class TiswaNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        nil
+    }
+}
+
 /// The network half: start the check and poll it. No UI; used by `TiswaVerify` and testable alone.
 public struct TiswaVerifyClient: Sendable {
+    private static let noRedirectDelegate = TiswaNoRedirectDelegate()
+
     public let configuration: TiswaVerifyConfiguration
     let send: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
     public init(configuration: TiswaVerifyConfiguration, session: URLSession = .shared) {
         self.init(configuration: configuration) { request in
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request, delegate: Self.noRedirectDelegate)
             guard let http = response as? HTTPURLResponse else { throw TiswaVerifyError.invalidResponse }
             return (data, http)
         }
@@ -108,13 +122,13 @@ public struct TiswaVerifyClient: Sendable {
         let pkce = TiswaPKCE.generate()
         let state = TiswaPKCE.randomToken(bytes: 16)
         let secret = TiswaPKCE.randomToken(bytes: 32)
+        let idempotencyKey = UUID().uuidString.lowercased()
         var body: [String: String] = [
             "program": configuration.program, "surface": "app_link", "redirect_uri": configuration.redirectURI.absoluteString,
             "code_challenge": pkce.challenge, "code_challenge_method": "S256", "state": state, "browser_secret": secret,
         ]
         if let nonce { body["nonce"] = nonce }
-        // The state doubles as the idempotency key: a start sent twice opens one check (audit 2026-11-26, H10).
-        let reply = try await post("authorize/start", body, idempotencyKey: state)
+        let reply = try await post("authorize/start", body, idempotencyKey: idempotencyKey)
         guard let id = reply["request_id"] as? String, id.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil,
               let link = (reply["app_link"] as? String).flatMap(URL.init(string:)) else {
             throw TiswaVerifyError.invalidResponse

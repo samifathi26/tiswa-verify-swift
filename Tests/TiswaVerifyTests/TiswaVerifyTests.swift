@@ -26,7 +26,12 @@ final class TiswaVerifyTests: XCTestCase {
         let request = try XCTUnwrap(sent.value)
         XCTAssertEqual(request.url?.absoluteString, "https://api.example.test/v1/authorize/start")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Tiswa-Publishable-Key"), "tsw_pk_test_x")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), check.state)
+        let idempotencyKey = try XCTUnwrap(request.value(forHTTPHeaderField: "Idempotency-Key"))
+        XCTAssertNotNil(
+            idempotencyKey.range(of: "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", options: .regularExpression),
+            "Idempotency-Key must be a lowercase RFC 4122 UUID v4, got \(idempotencyKey)"
+        )
+        XCTAssertNotEqual(idempotencyKey, check.state)
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: String])
         XCTAssertEqual(body["surface"], "app_link")
         XCTAssertEqual(body["redirect_uri"], "shopexample://tiswa/return")
@@ -89,6 +94,22 @@ final class TiswaVerifyTests: XCTestCase {
         let link = URL(string: "https://shop.example.sa/tiswa/app-callback?from=tiswa")!
         XCTAssertTrue(TiswaVerifyReturn.matches(URL(string: "https://SHOP.example.sa/tiswa/app-callback?from=tiswa&code=vc_1")!, redirect: link))
         XCTAssertFalse(TiswaVerifyReturn.matches(URL(string: "https://shop.example.sa/tiswa/other?code=vc_1")!, redirect: link))
+    }
+
+    func testRedirectIsRejected() async throws {
+        let delegate = TiswaNoRedirectDelegate()
+        let session = URLSession(configuration: .ephemeral)
+        let task = session.dataTask(with: URL(string: "https://api.example.test/v1/authorize/start")!)
+        let response = HTTPURLResponse(
+            url: URL(string: "https://api.example.test/v1/authorize/start")!,
+            statusCode: 302,
+            httpVersion: nil,
+            headerFields: ["Location": "https://evil.example/steal"]
+        )!
+        let next = URLRequest(url: URL(string: "https://evil.example/steal")!)
+        let redirected = await delegate.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: next)
+        XCTAssertNil(redirected, "HTTP redirects must never be followed")
+        session.invalidateAndCancel()
     }
 
     // MARK: Helpers
