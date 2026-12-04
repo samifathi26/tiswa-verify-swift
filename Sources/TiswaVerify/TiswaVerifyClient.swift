@@ -26,6 +26,31 @@ public struct TiswaVerifyConfiguration: Sendable {
         self.pollInterval = pollInterval
         self.deadline = deadline
     }
+
+    /// Validates `publishableKey` (rejecting `tsw_sk_*` secret keys) and enforces `https://`
+    /// (or loopback `http://`) on `apiBase` and `sheetBase`.
+    public func validate() throws {
+        let trimmedKey = publishableKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty, !trimmedKey.hasPrefix("tsw_sk_"),
+              Self.isSecureOrLoopbackURL(apiBase),
+              Self.isSecureOrLoopbackURL(sheetBase) else {
+            throw TiswaVerifyError.invalidConfiguration
+        }
+    }
+
+    /// True when `url` uses `https://` (or `http://` on `localhost` / `127.0.0.1` / `::1`) with no credentials.
+    public static func isSecureOrLoopbackURL(_ url: URL) -> Bool {
+        guard url.user == nil, url.password == nil,
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        if scheme == "https" { return true }
+        if scheme == "http" {
+            return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        }
+        return false
+    }
 }
 
 /// What your backend needs for `POST /v1/oauth/token`: the code, the verifier and the redirect.
@@ -54,6 +79,8 @@ public enum TiswaVerifyError: Error, Equatable, Sendable {
     case invalidResponse
     /// The app link Tiswa answered with is not a Tiswa https address; nothing was opened.
     case unsafeLink
+    /// Unsafe configuration (`http://` non-loopback `apiBase`/`sheetBase`, `tsw_sk_*` key, or invalid PKCE verifier).
+    case invalidConfiguration
 }
 
 /// A started check.
@@ -68,7 +95,13 @@ public struct TiswaVerifyCheck: Equatable, Sendable {
     public let redirectURI: URL
 
     /// The web sheet, for phones without Tiswa.
-    public func sheetURL(base: URL) -> URL { base.appendingPathComponent("r").appendingPathComponent(requestID) }
+    public func sheetURL(base: URL) -> URL {
+        precondition(
+            TiswaVerifyConfiguration.isSecureOrLoopbackURL(base),
+            "sheetBase must use https:// (or loopback http:// for local testing)"
+        )
+        return base.appendingPathComponent("r").appendingPathComponent(requestID)
+    }
 
     func result(code: String) -> TiswaVerifyResult {
         TiswaVerifyResult(code: code, codeVerifier: pkce.verifier, redirectURI: redirectURI.absoluteString, state: state, requestID: requestID)
@@ -119,6 +152,7 @@ public struct TiswaVerifyClient: Sendable {
     /// `POST /authorize/start` with surface `app_link`, the app redirect and a PKCE challenge.
     /// `nonce` is your cart or order id; it comes back to your server with the verification.
     public func start(nonce: String? = nil) async throws -> TiswaVerifyCheck {
+        try configuration.validate()
         let pkce = TiswaPKCE.generate()
         let state = TiswaPKCE.randomToken(bytes: 16)
         let secret = TiswaPKCE.randomToken(bytes: 32)
@@ -140,7 +174,15 @@ public struct TiswaVerifyClient: Sendable {
 
     /// `POST /authorize/{id}/result`.
     public func poll(_ check: TiswaVerifyCheck) async throws -> TiswaVerifyPoll {
-        let reply = try await post("authorize/\(check.requestID)/result", ["browser_secret": check.browserSecret])
+        try configuration.validate()
+        guard check.requestID.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil else {
+            throw TiswaVerifyError.invalidResponse
+        }
+        let reply = try await post(
+            "authorize/\(check.requestID)/result",
+            ["browser_secret": check.browserSecret],
+            idempotencyKey: UUID().uuidString.lowercased()
+        )
         switch reply["status"] as? String {
         case "open": return .waiting
         case "approved":
@@ -163,7 +205,12 @@ public struct TiswaVerifyClient: Sendable {
     }
 
     private func post(_ path: String, _ body: [String: String], idempotencyKey: String? = nil) async throws -> [String: Any] {
-        var request = URLRequest(url: configuration.apiBase.appendingPathComponent(path))
+        try configuration.validate()
+        let url = configuration.apiBase.appendingPathComponent(path)
+        guard TiswaVerifyConfiguration.isSecureOrLoopbackURL(url) else {
+            throw TiswaVerifyError.invalidConfiguration
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(configuration.publishableKey, forHTTPHeaderField: "Tiswa-Publishable-Key")

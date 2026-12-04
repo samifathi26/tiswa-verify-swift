@@ -112,6 +112,52 @@ final class TiswaVerifyTests: XCTestCase {
         session.invalidateAndCancel()
     }
 
+    func testConfigEnforcesHTTPSRejectsSecretKeyAndValidatesPKCE() async throws {
+        let badKeyConfig = TiswaVerifyConfiguration(
+            publishableKey: "tsw_sk_live_secret",
+            program: "prg_1",
+            redirectURI: URL(string: "shopexample://tiswa/return")!
+        )
+        XCTAssertThrowsError(try badKeyConfig.validate())
+        do {
+            _ = try await TiswaVerifyClient(configuration: badKeyConfig) { _ in Self.reply(200, "{}") }.start()
+            XCTFail("Expected invalidConfiguration")
+        } catch {
+            XCTAssertEqual(error as? TiswaVerifyError, .invalidConfiguration)
+        }
+
+        let badApiConfig = TiswaVerifyConfiguration(
+            publishableKey: "tsw_pk_test_x",
+            program: "prg_1",
+            redirectURI: URL(string: "shopexample://tiswa/return")!,
+            apiBase: URL(string: "http://api.tiswa.app/v1")!
+        )
+        XCTAssertThrowsError(try badApiConfig.validate())
+
+        let badSheetConfig = TiswaVerifyConfiguration(
+            publishableKey: "tsw_pk_test_x",
+            program: "prg_1",
+            redirectURI: URL(string: "shopexample://tiswa/return")!,
+            sheetBase: URL(string: "http://verify.tiswa.app")!
+        )
+        XCTAssertThrowsError(try badSheetConfig.validate())
+
+        let loopbackConfig = TiswaVerifyConfiguration(
+            publishableKey: "tsw_pk_test_x",
+            program: "prg_1",
+            redirectURI: URL(string: "shopexample://tiswa/return")!,
+            apiBase: URL(string: "http://127.0.0.1:4800/v1")!,
+            sheetBase: URL(string: "http://localhost:4800")!
+        )
+        XCTAssertNoThrow(try loopbackConfig.validate())
+
+        for badVerifier in ["short", String(repeating: "a", count: 42), String(repeating: "a", count: 129), String(repeating: "a", count: 43) + "!"] {
+            XCTAssertFalse(TiswaPKCE.isValidVerifier(badVerifier))
+            XCTAssertThrowsError(try TiswaPKCE(validating: badVerifier))
+        }
+        XCTAssertNoThrow(try TiswaPKCE(validating: String(repeating: "aZ09._~-", count: 16)))
+    }
+
     // MARK: Helpers
 
     private func parseError(_ url: String, _ check: TiswaVerifyCheck) -> TiswaVerifyError? {

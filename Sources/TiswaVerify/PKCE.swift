@@ -9,8 +9,25 @@ public struct TiswaPKCE: Equatable, Sendable {
     public let challenge: String
 
     public init(verifier: String) {
+        precondition(
+            Self.isValidVerifier(verifier),
+            "PKCE verifier must match RFC 7636 (^[A-Za-z0-9._~-]{43,128}$)"
+        )
         self.verifier = verifier
         challenge = TiswaPKCE.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+    }
+
+    /// Validating initializer that throws `TiswaVerifyError.invalidConfiguration` instead of trapping.
+    public init(validating verifier: String) throws {
+        guard Self.isValidVerifier(verifier) else {
+            throw TiswaVerifyError.invalidConfiguration
+        }
+        self.init(verifier: verifier)
+    }
+
+    /// True when `verifier` satisfies RFC 7636 (`^[A-Za-z0-9._~-]{43,128}$`).
+    public static func isValidVerifier(_ verifier: String) -> Bool {
+        verifier.range(of: "^[A-Za-z0-9._~-]{43,128}$", options: .regularExpression) != nil
     }
 
     /// A fresh 43-character verifier from 32 random bytes.
