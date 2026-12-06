@@ -62,10 +62,18 @@ public struct TiswaVerifyResult: Equatable, Sendable {
     public let requestID: String
 }
 
+/// Verified university membership role returned by Verify with Tiswa.
+public enum TiswaMemberRole: String, Codable, Equatable, Sendable {
+    case student
+    case faculty
+    case staff
+    case highSchool = "high_school"
+}
+
 public enum TiswaVerifyError: Error, Equatable, Sendable {
     /// The shopper closed the sheet or said not now. Carry on at full price.
     case cancelled
-    /// Not a verified student for this offer (the reason stays with the shopper).
+    /// Not eligible for this offer (the reason stays with the shopper).
     case notEligible
     /// The check's 10 minutes ran out.
     case expired
