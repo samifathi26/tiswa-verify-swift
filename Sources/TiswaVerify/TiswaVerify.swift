@@ -2,12 +2,12 @@
 import AuthenticationServices
 import UIKit
 
-/// Verify with Tiswa from an iPhone app, RFC 8252 style.
+/// Verify with tiswa from an iPhone app, RFC 8252 style.
 ///
 /// 1. Starts the check with your publishable key, your app redirect and a PKCE challenge.
-/// 2. Opens the Tiswa app (universal link) when it is installed; otherwise the web sheet in an
+/// 2. Opens the tiswa app (universal link) when it is installed; otherwise the web sheet in an
 ///    `ASWebAuthenticationSession`.
-/// 3. Tiswa sends the shopper back to your redirect with `?code=vc_…&state=…`. Pass every URL your
+/// 3. tiswa sends the shopper back to your redirect with `?code=vc_…&state=…`. Pass every URL your
 ///    app opens to `TiswaVerify.handle(_:)`; the session's own callback and a poll of the check
 ///    are the backstops.
 ///
@@ -43,7 +43,7 @@ public final class TiswaVerify: NSObject {
     }
 
     /// Call from `onOpenURL`, `scene(_:openURLContexts:)` or `scene(_:continue:)` (universal
-    /// links). True when the URL was Tiswa's return for a running check.
+    /// links). True when the URL was tiswa's return for a running check.
     @discardableResult
     public static func handle(_ url: URL) -> Bool {
         for run in runs {
@@ -62,24 +62,54 @@ public final class TiswaVerify: NSObject {
             var returningSince: Date?
             var failuresInARow = 0
             let startedAt = Date()
+            var nextDelay = max(0.25, client.configuration.pollInterval)
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(client.configuration.pollInterval * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(nextDelay * 1_000_000_000))
+                nextDelay = max(0.25, client.configuration.pollInterval)
                 guard !Task.isCancelled else { return }
                 // Offline or never answered: stop after the check's own lifetime, or 30 failed polls in a row,
                 // instead of waiting forever (audit 2026-11-26, H10).
                 if Date().timeIntervalSince(startedAt) > client.configuration.deadline { run.finish(.failure(.expired)); return }
-                let answer = try? await client.poll(run.check)
-                failuresInARow = answer == nil ? failuresInARow + 1 : 0
-                if failuresInARow >= 30 { run.finish(.failure(.expired)); return }
-                switch answer {
-                case .code(let code)?: run.finish(.success(run.check.result(code: code)))
-                case .failed(let error)?: run.finish(.failure(error))
-                case .returning?:
-                    // Approved in Tiswa, which opened the return URL. Give it time to arrive.
-                    let since = returningSince ?? Date()
-                    returningSince = since
-                    if Date().timeIntervalSince(since) > 30 { run.finish(.failure(.returnNotReceived)) }
-                case .waiting?, nil: break
+                do {
+                    let answer = try await client.poll(run.check)
+                    failuresInARow = 0
+                    switch answer {
+                    case .code(let code):
+                        run.finish(.success(run.check.result(code: code)))
+                        return
+                    case .failed(let error):
+                        run.finish(.failure(error))
+                        return
+                    case .rateLimited(let retryAfter):
+                        let remaining = max(0, client.configuration.deadline - Date().timeIntervalSince(startedAt))
+                        if remaining <= 0 { run.finish(.failure(.expired)); return }
+                        nextDelay = min(retryAfter, remaining)
+                    case .returning:
+                        // Approved in tiswa, which opened the return URL. Give it time to arrive.
+                        let since = returningSince ?? Date()
+                        returningSince = since
+                        if Date().timeIntervalSince(since) > 30 {
+                            run.finish(.failure(.returnNotReceived))
+                            return
+                        }
+                    case .waiting:
+                        break
+                    }
+                } catch let error as TiswaVerifyError {
+                    switch error {
+                    case .api(let status, _, _, _, _) where (400..<500).contains(status) && status != 429:
+                        run.finish(.failure(error))
+                        return
+                    case .invalidConfiguration, .redirectRefused:
+                        run.finish(.failure(error))
+                        return
+                    default:
+                        failuresInARow += 1
+                        if failuresInARow >= 30 { run.finish(.failure(.expired)); return }
+                    }
+                } catch {
+                    failuresInARow += 1
+                    if failuresInARow >= 30 { run.finish(.failure(.expired)); return }
                 }
             }
         }
@@ -89,27 +119,37 @@ public final class TiswaVerify: NSObject {
 
     private func present(_ run: Run) {
         let redirect = run.check.redirectURI
-        let url = run.check.sheetURL(base: client.configuration.sheetBase)
+        let url: URL
+        do {
+            url = try run.check.sheetURL(base: client.configuration.sheetBase, lang: client.configuration.lang)
+        } catch let err as TiswaVerifyError {
+            run.finish(.failure(err))
+            return
+        } catch {
+            run.finish(.failure(.invalidConfiguration))
+            return
+        }
         let done: ASWebAuthenticationSession.CompletionHandler = { callbackURL, error in
             Task { @MainActor in
                 if let callbackURL, let parsed = TiswaVerifyReturn.parse(callbackURL, check: run.check) {
                     run.finish(parsed)
-                } else if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
-                    // Closed by the shopper, or by us once the Tiswa app's return arrived.
+                } else if error != nil {
+                    // Closed by the shopper, presentation failed, or cancelled once the tiswa app's return arrived.
                     run.finish(.failure(.cancelled))
                 }
             }
         }
+        let isHttps = redirect.scheme?.lowercased() == "https"
         let session: ASWebAuthenticationSession
         if #available(iOS 17.4, *) {
-            let callback: ASWebAuthenticationSession.Callback = redirect.scheme == "https"
+            let callback: ASWebAuthenticationSession.Callback = isHttps
                 ? .https(host: redirect.host ?? "", path: redirect.path)
                 : .customScheme(redirect.scheme ?? "")
             session = ASWebAuthenticationSession(url: url, callback: callback, completionHandler: done)
         } else {
             // Before iOS 17.4 a universal-link redirect is not caught here: use a custom scheme
-            // there, or rely on the Tiswa app's return and the poll.
-            session = ASWebAuthenticationSession(url: url, callbackURLScheme: redirect.scheme == "https" ? nil : redirect.scheme,
+            // there, or rely on the tiswa app's return and the poll.
+            session = ASWebAuthenticationSession(url: url, callbackURLScheme: isHttps ? nil : redirect.scheme,
                                                  completionHandler: done)
         }
         let window = run.anchor ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }

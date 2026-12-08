@@ -16,16 +16,19 @@ final class TiswaVerifyTests: XCTestCase {
         XCTAssertNotEqual(fresh.verifier, TiswaPKCE.generate().verifier)
     }
 
-    func testStartSendsAnAppCheckWithPKCE() async throws {
+    func testStartSendsAnAppCheckWithPKCEAndSheetURLIncludesFragmentSecret() async throws {
         let sent = Box<URLRequest>()
         let client = TiswaVerifyClient(configuration: config) { request in
             sent.value = request
-            return Self.reply(200, #"{"request_id":"9b1c","env":"test","app_link":"https://tiswa.app/v/#r=9b1c"}"#)
+            return Self.reply(200, #"{"request_id":"9b1c","env":"test","expires_at":"2027-01-01T00:00:00Z","app_link":"https://tiswa.app/v/#r=9b1c"}"#)
         }
         let check = try await client.start(nonce: "cart_1")
         let request = try XCTUnwrap(sent.value)
         XCTAssertEqual(request.url?.absoluteString, "https://api.example.test/v1/authorize/start")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Tiswa-Publishable-Key"), "tsw_pk_test_x")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "tiswa-verify-swift/\(tiswaVerifySwiftVersion)")
+        XCTAssertEqual(request.timeoutInterval, 3)
         let idempotencyKey = try XCTUnwrap(request.value(forHTTPHeaderField: "Idempotency-Key"))
         XCTAssertNotNil(
             idempotencyKey.range(of: "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", options: .regularExpression),
@@ -42,33 +45,102 @@ final class TiswaVerifyTests: XCTestCase {
         XCTAssertNil(body["code_verifier"], "the verifier never leaves the app")
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(body["browser_secret"]).count, 32)
         XCTAssertEqual(check.appLink.absoluteString, "https://tiswa.app/v/#r=9b1c")
-        XCTAssertEqual(check.sheetURL(base: config.sheetBase).absoluteString, "https://verify.tiswa.app/r/9b1c")
+        XCTAssertEqual(check.env, "test")
+        XCTAssertEqual(check.expiresAt, "2027-01-01T00:00:00Z")
+        XCTAssertEqual(try check.sheetURL(base: config.sheetBase).absoluteString, "https://verify.tiswa.app/r/9b1c#s=\(check.browserSecret)")
+        XCTAssertEqual(try check.sheetURL(base: config.sheetBase, lang: "ar").absoluteString, "https://verify.tiswa.app/r/9b1c?lang=ar#s=\(check.browserSecret)")
     }
 
-    func testAPIErrorsCarryTheirCode() async {
+    func testStartRetriesTransientErrorWithSameIdempotencyKey() async throws {
+        let keys = Box<[String]>([])
+        let count = Box<Int>(0)
+        let client = TiswaVerifyClient(configuration: config) { request in
+            keys.value?.append(request.value(forHTTPHeaderField: "Idempotency-Key") ?? "")
+            let n = count.value ?? 0
+            count.value = n + 1
+            if n == 0 {
+                return Self.reply(503, #"{"error":{"code":"internal_error","message":"Busy"}}"#, headers: ["Retry-After": "0"])
+            }
+            return Self.reply(200, #"{"request_id":"9b1c","env":"test","app_link":"https://tiswa.app/v/#r=9b1c"}"#)
+        }
+        let check = try await client.start()
+        XCTAssertEqual(check.requestID, "9b1c")
+        XCTAssertEqual(keys.value?.count, 2)
+        XCTAssertEqual(keys.value?.first, keys.value?.last)
+    }
+
+    func testAPIErrorsCarryTheirCodeAndRequestIDAndRefuseRedirects() async {
         let client = TiswaVerifyClient(configuration: config) { _ in
-            Self.reply(400, #"{"error":{"code":"invalid_redirect_uri","message":"Register it first."}}"#)
+            Self.reply(400, #"{"error":{"code":"invalid_redirect_uri","message":"Register it first."}}"#, headers: ["Tiswa-Request-Id": "req_abc"])
         }
         do {
             _ = try await client.start()
             XCTFail("should throw")
         } catch {
-            XCTAssertEqual(error as? TiswaVerifyError, .api(status: 400, code: "invalid_redirect_uri", message: "Register it first."))
+            XCTAssertEqual(error as? TiswaVerifyError, .api(status: 400, code: "invalid_redirect_uri", message: "Register it first.", requestID: "req_abc", retryAfter: nil))
+        }
+
+        let redirectClient = TiswaVerifyClient(configuration: config) { _ in
+            Self.reply(302, "", headers: ["Location": "https://evil.example/steal"])
+        }
+        do {
+            _ = try await redirectClient.start()
+            XCTFail("should throw redirectRefused")
+        } catch {
+            XCTAssertEqual(error as? TiswaVerifyError, .redirectRefused)
         }
     }
 
-    func testPollStates() async throws {
-        let answers = Box<[String]>([#"{"status":"open"}"#, #"{"status":"approved","code_already_issued":true,"state":"s"}"#,
-                                     #"{"status":"approved","code":"vc_ab","state":"st 1&x"}"#, #"{"status":"declined"}"#,
-                                     #"{"status":"expired"}"#, #"{"status":"approved","code":"vc_cd","state":"other"}"#])
+    func testPollOmitsIdempotencyKeyHandles429AndStates() async throws {
+        let answers = Box<[(Int, String, [String: String])]>([
+            (200, #"{"status":"open"}"#, [:]),
+            (429, #"{"error":{"code":"rate_limited"}}"#, ["RateLimit-Reset": "4"]),
+            (200, #"{"status":"approved","code_already_issued":true,"state":"s"}"#, [:]),
+            (200, #"{"status":"approved","code":"vc_ab","state":"st 1&x"}"#, [:]),
+            (200, #"{"status":"declined"}"#, [:]),
+            (200, #"{"status":"expired"}"#, [:]),
+            (200, #"{"status":"approved","code":"vc_cd","state":"other"}"#, [:]),
+        ])
         let client = TiswaVerifyClient(configuration: config) { request in
             XCTAssertTrue(request.url!.path.hasSuffix("/authorize/9b1c/result"))
-            return Self.reply(200, answers.value!.removeFirst())
+            XCTAssertNil(request.value(forHTTPHeaderField: "Idempotency-Key"), "result polls must not send Idempotency-Key")
+            let next = answers.value!.removeFirst()
+            return Self.reply(next.0, next.1, headers: next.2)
         }
         let check = Self.check()
         let polls = [try await client.poll(check), try await client.poll(check), try await client.poll(check),
-                     try await client.poll(check), try await client.poll(check), try await client.poll(check)]
-        XCTAssertEqual(polls, [.waiting, .returning, .code("vc_ab"), .failed(.notEligible), .failed(.expired), .failed(.stateMismatch)])
+                     try await client.poll(check), try await client.poll(check), try await client.poll(check),
+                     try await client.poll(check)]
+        XCTAssertEqual(polls, [.waiting, .rateLimited(retryAfter: 4), .returning, .code("vc_ab"), .failed(.notEligible), .failed(.expired), .failed(.stateMismatch)])
+    }
+
+    func testAuthorizeURLBuilder() throws {
+        let pkce = TiswaPKCE.generate()
+        let url = try TiswaVerifyClient.authorizeURL(
+            clientID: "cli_0123456789abcdef01234567",
+            redirectURI: URL(string: "shopexample://tiswa/return")!,
+            codeChallenge: pkce.challenge,
+            state: "st_1",
+            nonce: "cart_1",
+            program: "prg_1",
+            lang: "ar"
+        )
+        let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(comps.scheme, "https")
+        XCTAssertEqual(comps.host, "verify.tiswa.app")
+        XCTAssertEqual(comps.path, "/authorize")
+        let q = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(q["client_id"], "cli_0123456789abcdef01234567")
+        XCTAssertEqual(q["code_challenge"], pkce.challenge)
+        XCTAssertEqual(q["code_challenge_method"], "S256")
+        XCTAssertEqual(q["scope"], "openid verify:student")
+        XCTAssertEqual(q["lang"], "ar")
+
+        XCTAssertThrowsError(try TiswaVerifyClient.authorizeURL(
+            clientID: "cli_1",
+            redirectURI: URL(string: "javascript:alert(1)")!,
+            codeChallenge: pkce.challenge
+        ))
     }
 
     func testOnlyTiswaLinksOpen() {
@@ -80,12 +152,14 @@ final class TiswaVerifyTests: XCTestCase {
         XCTAssertFalse(TiswaVerifyClient.isTiswaLink(URL(string: "https://user@tiswa.app/v")!))
     }
 
-    func testReturnURLParsing() throws {
+    func testReturnURLParsingRejectsDuplicatesAndMismatches() throws {
         let check = Self.check()
         let ok = TiswaVerifyReturn.parse(URL(string: "shopexample://tiswa/return?code=vc_0a1b&state=st%201%26x")!, check: check)
         XCTAssertEqual(try ok?.get(), TiswaVerifyResult(code: "vc_0a1b", codeVerifier: check.pkce.verifier,
                                                         redirectURI: "shopexample://tiswa/return", state: "st 1&x", requestID: "9b1c"))
         XCTAssertEqual(parseError("shopexample://tiswa/return?code=vc_1&state=other", check), .stateMismatch)
+        XCTAssertEqual(parseError("shopexample://tiswa/return?code=vc_1&code=vc_2&state=st%201%26x", check), .invalidResponse)
+        XCTAssertEqual(parseError("shopexample://tiswa/return?code=vc_1&state=st%201%26x&state=other", check), .invalidResponse)
         XCTAssertEqual(parseError("shopexample://tiswa/return?error=access_denied&state=st%201%26x", check), .cancelled)
         XCTAssertEqual(parseError("shopexample://tiswa/return?code=nope&state=st%201%26x", check), .invalidResponse)
         XCTAssertNil(TiswaVerifyReturn.parse(URL(string: "shopexample://orders/12?code=vc_1")!, check: check), "another deep link is not ours")
@@ -112,7 +186,7 @@ final class TiswaVerifyTests: XCTestCase {
         session.invalidateAndCancel()
     }
 
-    func testConfigEnforcesHTTPSRejectsSecretKeyAndValidatesPKCE() async throws {
+    func testConfigEnforcesHTTPSRejectsSecretKeyBadProgramRedirectTimingsAndPKCE() async throws {
         let badKeyConfig = TiswaVerifyConfiguration(
             publishableKey: "tsw_sk_live_secret",
             program: "prg_1",
@@ -126,21 +200,12 @@ final class TiswaVerifyTests: XCTestCase {
             XCTAssertEqual(error as? TiswaVerifyError, .invalidConfiguration)
         }
 
-        let badApiConfig = TiswaVerifyConfiguration(
-            publishableKey: "tsw_pk_test_x",
-            program: "prg_1",
-            redirectURI: URL(string: "shopexample://tiswa/return")!,
-            apiBase: URL(string: "http://api.tiswa.app/v1")!
-        )
-        XCTAssertThrowsError(try badApiConfig.validate())
-
-        let badSheetConfig = TiswaVerifyConfiguration(
-            publishableKey: "tsw_pk_test_x",
-            program: "prg_1",
-            redirectURI: URL(string: "shopexample://tiswa/return")!,
-            sheetBase: URL(string: "http://verify.tiswa.app")!
-        )
-        XCTAssertThrowsError(try badSheetConfig.validate())
+        XCTAssertThrowsError(try TiswaVerifyConfiguration(publishableKey: "tsw_pk_test_x", program: "  ", redirectURI: URL(string: "shopexample://tiswa/return")!).validate())
+        XCTAssertThrowsError(try TiswaVerifyConfiguration(publishableKey: "tsw_pk_test_x", program: "prg_1", redirectURI: URL(string: "http://evil.example/cb")!).validate())
+        XCTAssertThrowsError(try TiswaVerifyConfiguration(publishableKey: "tsw_pk_test_x", program: "prg_1", redirectURI: URL(string: "javascript:alert(1)")!).validate())
+        XCTAssertThrowsError(try TiswaVerifyConfiguration(publishableKey: "tsw_pk_test_x", program: "prg_1", redirectURI: URL(string: "shopexample://tiswa/return")!, pollInterval: 0).validate())
+        XCTAssertThrowsError(try TiswaVerifyConfiguration(publishableKey: "tsw_pk_test_x", program: "prg_1", redirectURI: URL(string: "shopexample://tiswa/return")!, deadline: -1).validate())
+        XCTAssertThrowsError(try Self.check().sheetURL(base: URL(string: "http://verify.tiswa.app")!))
 
         let loopbackConfig = TiswaVerifyConfiguration(
             publishableKey: "tsw_pk_test_x",
@@ -170,8 +235,8 @@ final class TiswaVerifyTests: XCTestCase {
                          browserSecret: String(repeating: "b", count: 43), nonce: nil, redirectURI: URL(string: "shopexample://tiswa/return")!)
     }
 
-    private static func reply(_ status: Int, _ json: String) -> (Data, HTTPURLResponse) {
-        (Data(json.utf8), HTTPURLResponse(url: URL(string: "https://api.example.test")!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    private static func reply(_ status: Int, _ json: String, headers: [String: String] = [:]) -> (Data, HTTPURLResponse) {
+        (Data(json.utf8), HTTPURLResponse(url: URL(string: "https://api.example.test")!, statusCode: status, httpVersion: nil, headerFields: headers)!)
     }
 }
 

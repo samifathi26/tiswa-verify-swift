@@ -1,8 +1,8 @@
 # TiswaVerify for iOS
 
-Verify with Tiswa from an iPhone app. The package starts the check with PKCE and opens the Tiswa app, or the web sheet in `ASWebAuthenticationSession` when Tiswa isn't installed. The shopper comes back to your app with a one-time code.
+Verify with tiswa from an iPhone app. The package starts the check with PKCE and opens the tiswa app, or the web sheet in `ASWebAuthenticationSession` when tiswa isn't installed. The shopper comes back to your app with a one-time code.
 
-Docs: https://developers.tiswa.app/developers/mobile
+Docs: https://developers.tiswa.app/mobile
 
 ## Install
 
@@ -25,7 +25,7 @@ let result = try await tiswa.verify(nonce: cart.id)
 
 Pass every URL your app opens to `TiswaVerify.handle(_:)` (`onOpenURL`, `scene(_:openURLContexts:)`, and `scene(_:continue:)` for universal links).
 
-Register the redirect for an **iOS** client in the Tiswa console. If `verify` throws, carry on at full price.
+Register the redirect for an **iOS** client in the tiswa partner console. If `verify` throws, carry on at full price.
 
 ## Test
 
