@@ -1,6 +1,6 @@
 import Foundation
 
-public let tiswaVerifySwiftVersion = "0.1.0"
+public let tiswaVerifySwiftVersion = "0.2.0"
 
 /// Your app's Verify with tiswa setup. Use the publishable key (`tsw_pk_…`), never the secret one.
 public struct TiswaVerifyConfiguration: Sendable {

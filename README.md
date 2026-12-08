@@ -6,7 +6,7 @@ Docs: https://developers.tiswa.app/mobile
 
 ## Install
 
-Swift Package Manager: `https://github.com/samifathi26/tiswa-verify-swift`, from `0.1.0`. iOS 15 or later.
+Swift Package Manager: `https://github.com/samifathi26/tiswa-verify-swift`, from `0.2.0`. iOS 15 or later.
 
 ## Use
 
